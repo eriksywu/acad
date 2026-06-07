@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import os
 import sys
 from dataclasses import dataclass
 from typing import Optional, Tuple
@@ -265,13 +266,72 @@ def _opt_float(value: Optional[str]) -> Optional[float]:
     return float(value)
 
 
-def process_csv(path: str) -> int:
+OUTPUT_COLUMNS = [
+    "symbol", "shares", "acquired", "sold",
+    "book_usd", "proceeds_usd",
+    "book_rate", "acb_cad", "proceeds_rate", "proceeds_cad",
+    "gain_cad", "estimated", "error",
+]
+
+
+def default_out_path(in_path: str) -> str:
+    stem, _ = os.path.splitext(in_path)
+    return f"{stem}_cad.csv"
+
+
+def _result_to_row(input_row: dict, r: Optional[Result], error: str) -> dict:
+    """Build one output-CSV row, preserving input cells and adding computed ones."""
+    if r is not None:
+        return {
+            "symbol": r.symbol,
+            "shares": f"{r.shares:g}",
+            "acquired": r.acquired.isoformat(),
+            "sold": r.sold.isoformat(),
+            "book_usd": f"{r.book_usd:.2f}",
+            "proceeds_usd": f"{r.proceeds_usd:.2f}",
+            "book_rate": f"{r.book_rate:.4f}",
+            "acb_cad": f"{r.acb_cad:.2f}",
+            "proceeds_rate": f"{r.proceeds_rate:.4f}",
+            "proceeds_cad": f"{r.proceeds_cad:.2f}",
+            "gain_cad": f"{r.gain_cad:.2f}",
+            "estimated": "yes" if (r.book_usd_estimated or r.proceeds_usd_estimated)
+                         else "no",
+            "error": "",
+        }
+    # Failed row: echo back whatever input we have, leave computed blank, note error.
+    return {
+        "symbol": (input_row.get("symbol") or "").strip(),
+        "shares": (input_row.get("shares") or "").strip(),
+        "acquired": (input_row.get("acquired") or "").strip(),
+        "sold": (input_row.get("sold") or "").strip(),
+        "book_usd": (input_row.get("book_usd") or "").strip(),
+        "proceeds_usd": (input_row.get("proceeds_usd") or "").strip(),
+        "book_rate": "", "acb_cad": "", "proceeds_rate": "",
+        "proceeds_cad": "", "gain_cad": "", "estimated": "", "error": error,
+    }
+
+
+def write_output_csv(out_path: str, out_rows: list) -> None:
+    with open(out_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=OUTPUT_COLUMNS)
+        writer.writeheader()
+        writer.writerows(out_rows)
+
+
+def process_csv(path: str, out_path: Optional[str] = None) -> int:
     """
-    Read a CSV of transactions and print a report per row plus a portfolio total.
+    Read a CSV of transactions, print a report per row plus a portfolio total, and
+    write an output CSV that repeats the input columns and adds:
+      book_rate, acb_cad, proceeds_rate, proceeds_cad, gain_cad, estimated, error
+
     Required headers: symbol, shares, acquired, sold.
     Optional headers:  book_usd, proceeds_usd  (blank cells are inferred from price).
-    A failing row is reported and skipped; remaining rows still process.
+    A failing row is reported, skipped in the totals, and written to the output CSV
+    with its computed fields blank and the reason in the `error` column.
     """
+    if out_path is None:
+        out_path = default_out_path(path)
+
     try:
         f = open(path, newline="", encoding="utf-8-sig")
     except OSError as exc:
@@ -297,6 +357,7 @@ def process_csv(path: str) -> int:
 
         results = []
         errors = []
+        out_rows = []
         for line_no, raw in enumerate(reader, start=2):  # row 1 is the header
             row = {field_map[k]: v for k, v in raw.items() if k in field_map}
             try:
@@ -311,12 +372,23 @@ def process_csv(path: str) -> int:
             except (RuntimeError, ValueError, KeyError, AttributeError,
                     argparse.ArgumentTypeError) as exc:
                 errors.append((line_no, str(exc)))
+                out_rows.append(_result_to_row(row, None, str(exc)))
                 continue
             results.append(r)
+            out_rows.append(_result_to_row(row, r, ""))
             print_report(r)
 
     print_portfolio_summary(results, errors)
-    return 0 if results and not errors else (0 if results else 1)
+
+    try:
+        write_output_csv(out_path, out_rows)
+        print(f"  Wrote {len(out_rows)} row(s) with gain_cad to: {out_path}")
+        print()
+    except OSError as exc:
+        print(f"Error: could not write output CSV '{out_path}': {exc}", file=sys.stderr)
+        return 1
+
+    return 0 if results else 1
 
 
 def print_portfolio_summary(results, errors) -> None:
@@ -380,6 +452,8 @@ def main(argv=None) -> int:
     )
     p.add_argument("--csv", help="Path to a CSV of transactions (one per row). "
                                  "When given, the single-transaction flags are ignored.")
+    p.add_argument("--out-csv", help="Where to write the results CSV in --csv mode. "
+                                     "Default: <input>_cad.csv next to the input.")
     p.add_argument("--symbol", help="Ticker, e.g. MSFT")
     p.add_argument("--shares", type=float, help="Number of shares sold")
     p.add_argument("--acquired", type=parse_date, help="Acquisition date, YYYY-MM-DD")
@@ -393,7 +467,7 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
 
     if args.csv:
-        return process_csv(args.csv)
+        return process_csv(args.csv, args.out_csv)
 
     # Single-transaction mode: these four are required.
     required = {"--symbol": args.symbol, "--shares": args.shares,
